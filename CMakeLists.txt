@@ -1,10 +1,10 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.14.4)
 
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 17)
 endif()
 
-if (CMAKE_COMPILER_IS_GNUCXX OR CMAKE_COMPILER_ID MATCHES "Clang")
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
@@ -20,9 +20,8 @@ find_package(rosbag2_storage REQUIRED)
 find_package(rosbag2_transport REQUIRED)
 
 ### QT PACKAGES ###
-# Prefer Qt5. This is because jazzy and kilted have both Qt5
-# and Qt6 installed, but Rqt is build against Qt5. Lyrical does
-# not have Qt5, so it will build against Qt6 in that case
+# Prefer Qt5, because it's the version that rosdep installs on Humble and
+# Jazzy, even if Qt6 is installed too. Lyrical and newer only install Qt6.
 find_package(Qt5 QUIET COMPONENTS Core Gui Widgets)
 if(Qt5_FOUND)
   set(QT_VERSION_MAJOR 5)
@@ -51,17 +50,17 @@ set(UI_FILES
   ui/console_window.ui
 )
 set(HEADER_FILES
-  include/swri_console/bag_reader.h
-  include/swri_console/console_master.h
-  include/swri_console/console_window.h
-  include/swri_console/log_database.h
-  include/swri_console/log_database_proxy_model.h
-  include/swri_console/node_click_handler.h
-  include/swri_console/node_list_model.h
-  include/swri_console/rosout_log_loader.h
-  include/swri_console/ros_thread.h
-  include/swri_console/unix_signal_handler.h
-  )
+  include/swri_console/bag_reader.hpp
+  include/swri_console/console_master.hpp
+  include/swri_console/console_window.hpp
+  include/swri_console/log_database.hpp
+  include/swri_console/log_database_proxy_model.hpp
+  include/swri_console/node_click_handler.hpp
+  include/swri_console/node_list_model.hpp
+  include/swri_console/rosout_log_loader.hpp
+  include/swri_console/ros_thread.hpp
+  include/swri_console/unix_signal_handler.hpp
+)
 
 set(SRC_FILES
   src/bag_reader.cpp
@@ -74,20 +73,24 @@ set(SRC_FILES
   src/rosout_log_loader.cpp
   src/ros_thread.cpp
   src/settings_keys.cpp
+  src/theme.cpp
   src/unix_signal_handler.cpp
-  )
+)
 
 qt_add_resources(RCC_SRCS resources/images.qrc)
+qt_add_resources(SRC_FILES resources/theme.qrc)
 qt_wrap_ui(SRC_FILES ${UI_FILES})
 qt_wrap_cpp(SRC_FILES ${HEADER_FILES})
 
-add_executable(swri_console ${HEADER_FILES} ${SRC_FILES} ${RCC_SRCS} src/main.cpp)
+# Everything except main() is in a static library, so that the tests can use it
+# too.  It isn't installed.
+add_library(${PROJECT_NAME}_core STATIC ${HEADER_FILES} ${SRC_FILES})
 
 if(HAVE_LOGGER_SERVICES)
-  target_compile_definitions(swri_console PRIVATE SWRI_CONSOLE_HAS_LOGGER_SERVICES)
+  target_compile_definitions(${PROJECT_NAME}_core PRIVATE SWRI_CONSOLE_HAS_LOGGER_SERVICES)
 endif()
 
-target_link_libraries(swri_console PUBLIC
+target_link_libraries(${PROJECT_NAME}_core PUBLIC
   Qt${QT_VERSION_MAJOR}::Core
   Qt${QT_VERSION_MAJOR}::Gui
   Qt${QT_VERSION_MAJOR}::Widgets
@@ -98,6 +101,9 @@ target_link_libraries(swri_console PUBLIC
   ${rosbag2_transport_TARGETS}
   rmw::rmw
 )
+
+add_executable(${PROJECT_NAME} ${RCC_SRCS} src/main.cpp)
+target_link_libraries(${PROJECT_NAME} PRIVATE ${PROJECT_NAME}_core)
 
 install(TARGETS ${PROJECT_NAME}
   DESTINATION lib/${PROJECT_NAME}
@@ -114,4 +120,36 @@ ament_export_dependencies(
   rosbag2_storage
   rosbag2_transport
   rmw)
+
+if(BUILD_TESTING)
+  # This package is also the root of its repository.  ament_copyright checks for
+  # a CONTRIBUTING.md there, so only check the directories with source files.
+  list(APPEND AMENT_LINT_AUTO_EXCLUDE ament_cmake_copyright)
+  find_package(ament_lint_auto REQUIRED)
+  ament_lint_auto_find_test_dependencies()
+  find_package(ament_cmake_copyright REQUIRED)
+  ament_copyright(include scripts src test tools)
+
+  find_package(ament_cmake_gtest REQUIRED)
+
+  find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Test)
+
+  # Each test has its own main(), because it has to create a QApplication.
+  function(swri_console_add_test name)
+    # The tests don't need a display.
+    ament_add_gtest(${name} test/${name}.cpp ENV QT_QPA_PLATFORM=offscreen)
+    if(TARGET ${name})
+      target_link_libraries(${name} ${PROJECT_NAME}_core Qt${QT_VERSION_MAJOR}::Test)
+    endif()
+  endfunction()
+
+  swri_console_add_test(test_bag_reader)
+  swri_console_add_test(test_console_master)
+  swri_console_add_test(test_console_window)
+  swri_console_add_test(test_log_database)
+  swri_console_add_test(test_ros_thread)
+  swri_console_add_test(test_rosout_log_loader)
+  swri_console_add_test(test_theme)
+endif()
+
 ament_package()
