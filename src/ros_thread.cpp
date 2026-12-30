@@ -1,7 +1,6 @@
 // *****************************************************************************
 //
 // Copyright (c) 2026, Southwest Research Institute® (SwRI®)
-// All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without
 // modification, are permitted provided that the following conditions are met:
@@ -10,50 +9,61 @@
 //     * Redistributions in binary form must reproduce the above copyright
 //       notice, this list of conditions and the following disclaimer in the
 //       documentation and/or other materials provided with the distribution.
-//     * Neither the name of Southwest Research Institute® (SwRI®) nor the
+//     * Neither the name of the Southwest Research Institute® (SwRI®) nor the
 //       names of its contributors may be used to endorse or promote products
 //       derived from this software without specific prior written permission.
 //
 // THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
 // AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
 // IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL Southwest Research Institute® BE LIABLE 
-// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL 
-// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR 
-// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER 
-// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT 
-// LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY 
-// OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
-// DAMAGE.
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY
+// DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+// (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+// LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+// ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+// SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //
 // *****************************************************************************
 
-#include <QCoreApplication>
 
-#include <rclcpp/qos.hpp>
+#include "swri_console/ros_thread.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <iterator>
+#include <sstream>
+#include <string>
+#include <utility>
+
 #include <rclcpp/rclcpp.hpp>
-#include <rclcpp/version.h>
-#include <rclcpp/executors/single_threaded_executor.hpp>
-
-#include "swri_console/ros_thread.h"
-
-using namespace std::literals::chrono_literals;
 
 namespace swri_console
 {
+namespace
+{
+const char ROSOUT_TOPIC[] = "/rosout";
 
-RosThread::RosThread(int argc, char** argv) :
-  is_connected_(false),
+// Any messages that don't fit in the queue before the next spin are lost.  The
+// default of 1000 for RosoutQoS isn't enough if many nodes start or log a lot at
+// the same time.
+constexpr size_t QUEUE_SIZE = 10000;
+}  // namespace
+
+RosThread::RosThread(int argc, char ** argv)
+: is_connected_(false),
   is_running_(true)
 {
-  rclcpp::init(argc, argv);
+  // The signal handlers of rclcpp shut ROS down on another thread, even while this one is
+  // connecting to it.  That throws exceptions, and can crash the middleware.
+  // UnixSignalHandler already quits the program for the same signals.
+  rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
   executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
 }
 
 void RosThread::run()
 {
-  while (is_running_)
-  {
+  while (is_running_) {
     bool is_initialized = rclcpp::ok();
 
     if (!is_connected_ && is_initialized) {
@@ -61,7 +71,7 @@ void RosThread::run()
     } else if (is_connected_ && !is_initialized) {
       stopRos();
     } else if (is_connected_ && is_initialized) {
-      executor_->spin_some();
+      spin();
       Q_EMIT spun();
     }
     msleep(50);
@@ -72,8 +82,9 @@ void RosThread::run()
 void RosThread::shutdown()
 {
   is_running_ = false;
-  if (rclcpp::ok())
-  {
+  // ROS can't be shut down while the thread is using it.
+  wait();
+  if (rclcpp::ok()) {
     rclcpp::shutdown();
   }
 }
@@ -86,17 +97,26 @@ void RosThread::startRos()
   // so we manually make it anonymous.  This is the same way ros::init does
   // it in ROS 1.
   std::stringstream name;
-  name << "swri_console";
-  char buf[200];
-  std::snprintf(buf, sizeof(buf), "_%llu", (unsigned long long)rclcpp::Clock().now().nanoseconds());
-  name << buf;
+  name << "swri_console_" << rclcpp::Clock().now().nanoseconds();
 
   nh_ = rclcpp::Node::make_shared(name.str());
 
-  rosout_sub_ = nh_->create_subscription<rcl_interfaces::msg::Log>(
-    "/rosout",
-    getQos(),
-    std::bind(&RosThread::emptyLogQueue, this, std::placeholders::_1));
+  rosout_sub_ = nh_->create_subscription<Log>(
+    ROSOUT_TOPIC, rclcpp::RosoutQoS(rclcpp::KeepLast(QUEUE_SIZE)),
+    [this](Log::ConstSharedPtr first, const rclcpp::MessageInfo & info) {
+      // Emit all of the messages that are already in the queue as a single batch.
+      // This avoids posting one cross-thread queued signal per log message.
+      std::vector<Log::ConstSharedPtr> msgs;
+      takeMessages(
+        *rosout_sub_, std::move(first), info,
+        [&](Log::ConstSharedPtr msg, const PublisherId & publisher) {
+          msgs.push_back(std::move(msg));
+          if (other_sub_) {
+            rosout_publishers_.insert(publisher);
+          }
+        });
+      Q_EMIT logReceived(std::move(msgs));
+    });
 
   executor_->add_node(nh_);
 
@@ -105,8 +125,7 @@ void RosThread::startRos()
 
 void RosThread::stopRos()
 {
-  if (nh_)
-  {
+  if (nh_) {
     executor_->remove_node(nh_);
   }
   rclcpp::shutdown();
@@ -114,34 +133,92 @@ void RosThread::stopRos()
   Q_EMIT connected(false);
 }
 
-void RosThread::emptyLogQueue(rcl_interfaces::msg::Log::ConstSharedPtr msg)
+void RosThread::spin()
 {
-  // Collect the message that triggered this callback along with any others
-  // already queued up in the subscription, and emit them as a single batch.
-  // This avoids posting one cross-thread queued signal per log message.
-  std::vector<rcl_interfaces::msg::Log::ConstSharedPtr> msgs;
-  msgs.push_back(std::move(msg));
+  // If rosout_sub_ also receives messages from a publisher, the ones from other_sub_ are
+  // duplicates.  It can receive them slightly later, so only decide that after another spin.
+  std::vector<std::pair<PublisherId, Log::ConstSharedPtr>> last_messages;
+  last_messages.swap(other_messages_);
+  executor_->spin_some();
 
-  rclcpp::MessageInfo message_info;
-  while(true) {
-    rcl_interfaces::msg::Log::SharedPtr m_ptr (new rcl_interfaces::msg::Log);
-    if (!rosout_sub_->take(*m_ptr, message_info)) {
-      break;
+  std::vector<Log::ConstSharedPtr> msgs;
+  for (auto & message : last_messages) {
+    if (rosout_publishers_.count(message.first) == 0) {
+      msgs.push_back(std::move(message.second));
     }
-    msgs.push_back(std::move(m_ptr));
+  }
+  if (!msgs.empty()) {
+    Q_EMIT logReceived(std::move(msgs));
   }
 
-  Q_EMIT logReceived(std::move(msgs));
+  // Check for new publishers about twice per second.
+  if (spin_count_++ % 10 == 0) {
+    updateOtherSubscription();
+  }
 }
 
-rclcpp::QoS RosThread::getQos()
+void RosThread::updateOtherSubscription()
 {
-  // Humble and on can use the same QoS as the standard rosout config. Later versions
-  // can use the best available QoS for improved compatibility
-#if RCLCPP_VERSION_GTE(17, 0, 0)
-  return rclcpp::BestAvailableQoS();
-#else
-  return rclcpp::RosoutQoS();
-#endif
+  bool is_needed = false;
+  bool is_reliable = true;
+  for (const auto & publisher : nh_->get_publishers_info_by_topic(ROSOUT_TOPIC)) {
+    const rclcpp::QoS & qos = publisher.qos_profile();
+    const bool is_best_effort = qos.reliability() == rclcpp::ReliabilityPolicy::BestEffort;
+    if (is_best_effort || qos.durability() == rclcpp::DurabilityPolicy::Volatile) {
+      is_needed = true;
+    }
+    if (is_best_effort) {
+      is_reliable = false;
+    }
+  }
+
+  if (!is_needed) {
+    other_sub_.reset();
+    return;
+  }
+
+  rclcpp::QoS qos{rclcpp::KeepLast(QUEUE_SIZE)};
+  qos.durability_volatile();
+  if (is_reliable) {
+    qos.reliable();
+  } else {
+    qos.best_effort();
+  }
+  if (other_sub_ && other_sub_->get_actual_qos().reliability() == qos.reliability()) {
+    return;
+  }
+  other_sub_ = nh_->create_subscription<Log>(
+    ROSOUT_TOPIC, qos,
+    [this](Log::ConstSharedPtr first, const rclcpp::MessageInfo & info) {
+      takeMessages(
+        *other_sub_, std::move(first), info,
+        [this](Log::ConstSharedPtr msg, const PublisherId & publisher) {
+          other_messages_.emplace_back(publisher, std::move(msg));
+        });
+    });
 }
+
+void RosThread::takeMessages(
+  rclcpp::Subscription<Log> & subscription, Log::ConstSharedPtr msg,
+  const rclcpp::MessageInfo & info, const MessageFunction & function)
+{
+  const auto publisher = [](const rclcpp::MessageInfo & message_info) {
+      PublisherId id;
+      const auto & data = message_info.get_rmw_message_info().publisher_gid.data;
+      std::copy(std::begin(data), std::end(data), id.begin());
+      return id;
+    };
+  function(std::move(msg), publisher(info));
+
+  // Stop after a full queue.  Otherwise, this would never end if messages arrived faster
+  // than they can be read.
+  for (size_t i = 1; i < QUEUE_SIZE; i++) {
+    auto next = std::make_shared<Log>();
+    rclcpp::MessageInfo next_info;
+    if (!subscription.take(*next, next_info)) {
+      break;
+    }
+    function(std::move(next), publisher(next_info));
+  }
 }
+}  // namespace swri_console
