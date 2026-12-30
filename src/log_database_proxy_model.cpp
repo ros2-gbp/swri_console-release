@@ -1,7 +1,6 @@
 // *****************************************************************************
 //
 // Copyright (c) 2026, Southwest Research Institute® (SwRI®)
-// All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without
 // modification, are permitted provided that the following conditions are met:
@@ -10,65 +9,80 @@
 //     * Redistributions in binary form must reproduce the above copyright
 //       notice, this list of conditions and the following disclaimer in the
 //       documentation and/or other materials provided with the distribution.
-//     * Neither the name of Southwest Research Institute® (SwRI®) nor the
+//     * Neither the name of the Southwest Research Institute® (SwRI®) nor the
 //       names of its contributors may be used to endorse or promote products
 //       derived from this software without specific prior written permission.
 //
 // THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
 // AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
 // IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL Southwest Research Institute® BE LIABLE
-// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-// LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
-// OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
-// DAMAGE.
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY
+// DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+// (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+// LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+// ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+// SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //
 // *****************************************************************************
 
-#include <cstdio>
-#include <algorithm>
-#include <iterator>
-#include <iomanip>
-#include <chrono>
-#include <ctime>
-#include <limits>
 
+#include "swri_console/log_database_proxy_model.hpp"
+
+#include <QByteArray>
+#include <QChar>
+#include <QColor>
+#include <QDateTime>
+#include <QIODevice>
+#include <QModelIndex>
+#include <QRegularExpressionMatch>
+#include <QSaveFile>
+#include <QSettings>
+#include <QTimer>
+#include <QVariant>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <utility>
+
+#include <rcl_interfaces/msg/log.hpp>
 #include <rclcpp/rclcpp.hpp>
 
-#include <swri_console/log_database_proxy_model.h>
-#include <swri_console/log_database.h>
-#include <swri_console/settings_keys.h>
+#include "swri_console/log_database.hpp"
+#include "swri_console/settings_keys.hpp"
+#include "swri_console/theme.hpp"
 
-#include <QApplication>
-#include <QColor>
-#include <QFile>
-#include <QMessageBox>
-#include <QTextStream>
-#include <QTimer>
-#include <QSettings>
-#include <QVariant>
-#include <QtGlobal>
-
-namespace {
+namespace
+{
 // Picks black or white text so it stays legible against an arbitrary
 // user-chosen background color, using the standard ITU-R BT.601 perceptual
 // luminance approximation.
-QColor ContrastingForeground(const QColor &background)
+QColor ContrastingForeground(const QColor & background)
 {
   double luminance = (0.299 * background.red() +
-                       0.587 * background.green() +
-                       0.114 * background.blue()) / 255.0;
+    0.587 * background.green() +
+    0.114 * background.blue()) / 255.0;
   return luminance > 0.5 ? QColor(Qt::black) : QColor(Qt::white);
+}
+
+constexpr int64_t NANOSECONDS_PER_SECOND = 1000000000;
+
+// Returns the milliseconds after the last whole second.  A double can't store
+// most fractions of a second exactly, so calculating them from seconds() is
+// often one too low.
+int millisecondsOf(int64_t nanoseconds)
+{
+  return static_cast<int>(nanoseconds % NANOSECONDS_PER_SECOND / 1000000);
 }
 }  // namespace
 
 namespace swri_console
 {
-LogDatabaseProxyModel::LogDatabaseProxyModel(LogDatabase *db)
-  : QAbstractListModel()
+LogDatabaseProxyModel::LogDatabaseProxyModel(LogDatabase * db)
+: QAbstractListModel()
   , severity_mask_(0)
   , colorize_logs_(true)
   , display_time_(true)
@@ -79,26 +93,30 @@ LogDatabaseProxyModel::LogDatabaseProxyModel(LogDatabase *db)
   , use_regular_expressions_(false)
   , latest_log_index_(0)
   , earliest_log_index_(0)
-  , highlight_color_(QApplication::palette().color(QPalette::Highlight))
-  , debug_color_(QApplication::palette().color(QPalette::PlaceholderText))
-  , info_color_(QApplication::palette().color(QPalette::Text))
-  , warn_color_(QColor(255,127,0))
-  , error_color_(Qt::red)
-  , fatal_color_(Qt::magenta)
   , db_(db)
-  , failedSearchText_("")
-  , failedSearchIndex_(0)
 {
-  QObject::connect(db_, SIGNAL(databaseCleared()),
-                   this, SLOT(handleDatabaseCleared()));
-  QObject::connect(db_, SIGNAL(messagesAdded()),
-                   this, SLOT(processNewMessages()));
+  const MessageColors colors = Theme::messageColors(Theme::isDark());
+  exclude_preview_color_ = colors.exclude_preview;
+  highlight_color_ = colors.highlight;
+  debug_color_ = colors.debug;
+  info_color_ = colors.info;
+  warn_color_ = colors.warn;
+  error_color_ = colors.error;
+  fatal_color_ = colors.fatal;
 
-  QObject::connect(db_, SIGNAL(minTimeUpdated()),
-                   this, SLOT(minTimeUpdated()));
+  QObject::connect(
+    db_, SIGNAL(databaseCleared()),
+    this, SLOT(handleDatabaseCleared()));
+  QObject::connect(
+    db_, SIGNAL(messagesAdded()),
+    this, SLOT(processNewMessages()));
+
+  QObject::connect(
+    db_, SIGNAL(minTimeUpdated()),
+    this, SLOT(minTimeUpdated()));
 }
 
-void LogDatabaseProxyModel::setNodeFilter(const std::set<std::string> &names)
+void LogDatabaseProxyModel::setNodeFilter(const std::set<std::string> & names)
 {
   names_ = names;
   reset();
@@ -122,14 +140,13 @@ void LogDatabaseProxyModel::setAbsoluteTime(bool absolute)
   settings.setValue(SettingsKeys::ABSOLUTE_TIMESTAMPS, display_absolute_time_);
 
   if (display_time_ && !msg_mapping_.empty()) {
-    Q_EMIT dataChanged(index(0), index(msg_mapping_.size()));
+    Q_EMIT dataChanged(index(0), index(msg_mapping_.size() - 1));
   }
 }
 
 void LogDatabaseProxyModel::setHumanReadableTime(bool human_readable_time)
 {
-  if (human_readable_time == human_readable_time_)
-  {
+  if (human_readable_time == human_readable_time_) {
     return;
   }
 
@@ -138,9 +155,8 @@ void LogDatabaseProxyModel::setHumanReadableTime(bool human_readable_time)
   QSettings settings;
   settings.setValue(SettingsKeys::HUMAN_READABLE_TIME, human_readable_time_);
 
-  if (display_time_ && msg_mapping_.size())
-  {
-    Q_EMIT dataChanged(index(0), index(msg_mapping_.size()));
+  if (display_time_ && msg_mapping_.size()) {
+    Q_EMIT dataChanged(index(0), index(msg_mapping_.size() - 1));
   }
 }
 
@@ -155,7 +171,7 @@ void LogDatabaseProxyModel::setColorizeLogs(bool colorize_logs)
   settings.setValue(SettingsKeys::COLORIZE_LOGS, colorize_logs_);
 
   if (!msg_mapping_.empty()) {
-    Q_EMIT dataChanged(index(0), index(msg_mapping_.size()));
+    Q_EMIT dataChanged(index(0), index(msg_mapping_.size() - 1));
   }
 }
 
@@ -171,7 +187,7 @@ void LogDatabaseProxyModel::setDisplayTime(bool display)
   settings.setValue(SettingsKeys::DISPLAY_TIMESTAMPS, display_time_);
 
   if (!msg_mapping_.empty()) {
-    Q_EMIT dataChanged(index(0), index(msg_mapping_.size()));
+    Q_EMIT dataChanged(index(0), index(msg_mapping_.size() - 1));
   }
 }
 
@@ -187,7 +203,7 @@ void LogDatabaseProxyModel::setDisplayLogger(bool logger_name)
   settings.setValue(SettingsKeys::DISPLAY_LOGGER, display_logger_);
 
   if (!msg_mapping_.empty()) {
-    Q_EMIT dataChanged(index(0), index(msg_mapping_.size()));
+    Q_EMIT dataChanged(index(0), index(msg_mapping_.size() - 1));
   }
 }
 
@@ -203,7 +219,7 @@ void LogDatabaseProxyModel::setDisplayFunction(bool function_name)
   settings.setValue(SettingsKeys::DISPLAY_FUNCTION, display_function_);
 
   if (!msg_mapping_.empty()) {
-    Q_EMIT dataChanged(index(0), index(msg_mapping_.size()));
+    Q_EMIT dataChanged(index(0), index(msg_mapping_.size() - 1));
   }
 }
 
@@ -220,7 +236,7 @@ void LogDatabaseProxyModel::setUseRegularExpressions(bool useRegexps)
 }
 
 void LogDatabaseProxyModel::setIncludeFilters(
-  const QStringList &list)
+  const QStringList & list)
 {
   include_strings_ = list;
   // The text and regexp filters are always updated at the same time, so this
@@ -229,16 +245,31 @@ void LogDatabaseProxyModel::setIncludeFilters(
 }
 
 void LogDatabaseProxyModel::setExcludeFilters(
-  const QStringList &list)
+  const QStringList & list)
 {
   exclude_strings_ = list;
-  // The text and regexp filters are always updated at the same time, so this
-  // value will be saved by setExcludeRegexpPattern.
   reset();
 }
 
 
-void LogDatabaseProxyModel::setIncludeRegexpPattern(const QString& pattern)
+void LogDatabaseProxyModel::RegexpFilter::setPattern(const QString & pattern)
+{
+  const QRegularExpression new_regexp(pattern);
+  is_valid = new_regexp.isValid();
+  if (is_valid) {
+    regexp = new_regexp;
+  }
+}
+
+bool LogDatabaseProxyModel::RegexpFilter::matches(const LogEntry & item) const
+{
+  // For multi-line messages, we join the lines together with a
+  // space to make it easy for users to use filters that spread
+  // across the new lines.
+  return regexp.match(item.text.join(" ")).hasMatch();
+}
+
+void LogDatabaseProxyModel::setIncludeRegexpPattern(const QString & pattern)
 {
   include_regexp_.setPattern(pattern);
   QSettings settings;
@@ -246,15 +277,13 @@ void LogDatabaseProxyModel::setIncludeRegexpPattern(const QString& pattern)
   reset();
 }
 
-void LogDatabaseProxyModel::setExcludeRegexpPattern(const QString& pattern)
+void LogDatabaseProxyModel::setExcludeRegexpPattern(const QString & pattern)
 {
   exclude_regexp_.setPattern(pattern);
-  QSettings settings;
-  settings.setValue(SettingsKeys::EXCLUDE_FILTER, pattern);
   reset();
 }
 
-void LogDatabaseProxyModel::setExcludePreviewFilter(const QString& term)
+void LogDatabaseProxyModel::setExcludePreviewFilter(const QString & term)
 {
   if (use_regular_expressions_) {
     exclude_preview_regexp_.setPattern(term);
@@ -264,15 +293,13 @@ void LogDatabaseProxyModel::setExcludePreviewFilter(const QString& term)
     exclude_preview_regexp_.setPattern(QString());
   }
 
-  repaintBackgrounds();
+  repaintRows();
 }
 
-void LogDatabaseProxyModel::setOutputFormat(const QString& format)
+void LogDatabaseProxyModel::setOutputFormat(const QString & format)
 {
   output_format_ = format;
   parseOutputFormat();
-  QSettings settings;
-  settings.setValue(SettingsKeys::OUTPUT_FORMAT, format);
 
   // Unlike most other display-only tweaks, a multi-line format can add or
   // remove rows per log entry (header/footer lines), so msg_mapping_ has
@@ -280,119 +307,97 @@ void LogDatabaseProxyModel::setOutputFormat(const QString& format)
   reset();
 }
 
-void LogDatabaseProxyModel::repaintBackgrounds()
+void LogDatabaseProxyModel::repaintRows()
 {
-  // Highlight (like the exclude preview) never changes which rows are
-  // accepted, so there's no need to rebuild msg_mapping_ via reset(); just
-  // repaint the affected rows.
+  // Colors (including the highlight and the exclude preview) never change
+  // which rows are accepted, so there's no need to rebuild msg_mapping_ via
+  // reset(), which would also clear the selection; just repaint the rows.
   if (rowCount(QModelIndex()) > 0) {
-    Q_EMIT dataChanged(index(0), index(rowCount(QModelIndex()) - 1), {Qt::BackgroundRole});
+    Q_EMIT dataChanged(
+      index(0), index(rowCount(QModelIndex()) - 1), {Qt::BackgroundRole, Qt::ForegroundRole});
   }
 }
 
-void LogDatabaseProxyModel::setHighlightFilters(const QStringList &list)
+void LogDatabaseProxyModel::setHighlightFilters(const QStringList & list)
 {
   highlight_strings_ = list;
   // The text and regexp filters are always updated at the same time, so this
   // value will be saved by setHighlightRegexpPattern.
-  repaintBackgrounds();
+  repaintRows();
 }
 
-void LogDatabaseProxyModel::setHighlightRegexpPattern(const QString& pattern)
+void LogDatabaseProxyModel::setHighlightRegexpPattern(const QString & pattern)
 {
   highlight_regexp_.setPattern(pattern);
   QSettings settings;
   settings.setValue(SettingsKeys::HIGHLIGHT_FILTER, pattern);
-  repaintBackgrounds();
+  repaintRows();
 }
 
-void LogDatabaseProxyModel::setHighlightColor(const QColor& highlight_color)
+void LogDatabaseProxyModel::setHighlightColor(const QColor & highlight_color)
 {
   highlight_color_ = highlight_color;
-  QSettings settings;
-  settings.setValue(SettingsKeys::HIGHLIGHT_COLOR, highlight_color);
-  repaintBackgrounds();
+  repaintRows();
+}
+
+void LogDatabaseProxyModel::setExcludePreviewColor(const QColor & color)
+{
+  exclude_preview_color_ = color;
+  repaintRows();
 }
 
 bool LogDatabaseProxyModel::isHighlightValid() const
 {
-  if (use_regular_expressions_ && !highlight_regexp_.isValid()) {
+  if (use_regular_expressions_ && !highlight_regexp_.is_valid) {
     return false;
   }
   return true;
 }
 
-void LogDatabaseProxyModel::setDebugColor(const QColor& debug_color)
+void LogDatabaseProxyModel::setDebugColor(const QColor & debug_color)
 {
   debug_color_ = debug_color;
-  QSettings settings;
-  settings.setValue(SettingsKeys::DEBUG_COLOR, debug_color);
-  reset();
+  repaintRows();
 }
 
-void LogDatabaseProxyModel::setInfoColor(const QColor& info_color)
+void LogDatabaseProxyModel::setInfoColor(const QColor & info_color)
 {
   info_color_ = info_color;
-  QSettings settings;
-  settings.setValue(SettingsKeys::INFO_COLOR, info_color);
-  reset();
+  repaintRows();
 }
 
-void LogDatabaseProxyModel::setWarnColor(const QColor& warn_color)
+void LogDatabaseProxyModel::setWarnColor(const QColor & warn_color)
 {
   warn_color_ = warn_color;
-  QSettings settings;
-  settings.setValue(SettingsKeys::WARN_COLOR, warn_color);
-  reset();
+  repaintRows();
 }
 
-void LogDatabaseProxyModel::setErrorColor(const QColor& error_color)
+void LogDatabaseProxyModel::setErrorColor(const QColor & error_color)
 {
   error_color_ = error_color;
-  QSettings settings;
-  settings.setValue(SettingsKeys::ERROR_COLOR, error_color);
-  reset();
+  repaintRows();
 }
 
-void LogDatabaseProxyModel::setFatalColor(const QColor& fatal_color)
+void LogDatabaseProxyModel::setFatalColor(const QColor & fatal_color)
 {
   fatal_color_ = fatal_color;
-  QSettings settings;
-  settings.setValue(SettingsKeys::FATAL_COLOR, fatal_color);
-  reset();
+  repaintRows();
 }
 
-void LogDatabaseProxyModel::setNodeColor(const std::string& node, const QColor& color)
+void LogDatabaseProxyModel::setNodeColor(const std::string & node, const QColor & color)
 {
   node_colors_[node] = color;
-
-  QVariantMap map;
-  for (const auto &kv : node_colors_) {
-    map.insert(QString::fromStdString(kv.first), kv.second);
-  }
-  QSettings settings;
-  settings.setValue(SettingsKeys::NODE_COLORS, map);
-
-  repaintBackgrounds();
+  repaintRows();
 }
 
-void LogDatabaseProxyModel::clearNodeColor(const std::string& node)
+void LogDatabaseProxyModel::clearNodeColor(const std::string & node)
 {
-  if (node_colors_.erase(node) == 0) {
-    return;
+  if (node_colors_.erase(node) > 0) {
+    repaintRows();
   }
-
-  QVariantMap map;
-  for (const auto &kv : node_colors_) {
-    map.insert(QString::fromStdString(kv.first), kv.second);
-  }
-  QSettings settings;
-  settings.setValue(SettingsKeys::NODE_COLORS, map);
-
-  repaintBackgrounds();
 }
 
-int LogDatabaseProxyModel::rowCount(const QModelIndex &parent) const
+int LogDatabaseProxyModel::rowCount(const QModelIndex & parent) const
 {
   if (parent.isValid()) {
     return 0;
@@ -404,7 +409,7 @@ int LogDatabaseProxyModel::rowCount(const QModelIndex &parent) const
 
 bool LogDatabaseProxyModel::isIncludeValid() const
 {
-  if (use_regular_expressions_ && !include_regexp_.isValid()) {
+  if (use_regular_expressions_ && !include_regexp_.is_valid) {
     return false;
   }
   return true;
@@ -412,100 +417,71 @@ bool LogDatabaseProxyModel::isIncludeValid() const
 
 bool LogDatabaseProxyModel::isExcludeValid() const
 {
-  if (use_regular_expressions_ && !exclude_regexp_.isValid()) {
+  if (use_regular_expressions_ && !exclude_regexp_.is_valid) {
     return false;
   }
-  if (use_regular_expressions_ && !exclude_preview_regexp_.isValid()) {
+  if (use_regular_expressions_ && !exclude_preview_regexp_.is_valid) {
     return false;
   }
   return true;
 }
 
-// Locates the next index based on search criteria, VCM 25 April 2017
-// searchText_ - string from searchText, all upper case and trimmed spaces
-// index - currently selected item in messageList
-// increment - +1 = next||search(i.e. down), -1 = prev (i.e. up)
-int LogDatabaseProxyModel::getItemIndex(const QString& searchText, int index, int increment)
+int LogDatabaseProxyModel::getItemIndex(
+  const QString & search_text, int index, int increment) const
 {
-  int searchNotFound = -1;  // indicates search not found
-  int counter=0;  // used to stop loop once full list has been searched
-  bool partialSearch = false;  // tells main loop to run a partial search, triggered by prior failed search
-  if(searchText.isEmpty() || msg_mapping_.empty())  // skip search for 1)empty string 2)empty set
-  {
-    clearSearchFailure();  // reset failed search variables
-    return searchNotFound;
+  const int row_count = static_cast<int>(msg_mapping_.size());
+  if (search_text.isEmpty()) {
+    return -1;
   }
 
-  // round corners for searches
-  if(index<0)  // if index < 0, set to size()-1;
-  {
-    index = static_cast<int>(msg_mapping_.size()) - 1;
-  }
-  else if(index >= msg_mapping_.size())  // if index >size(), set to 0;
-  {
+  // Continue at the other end of the list.
+  if (index < 0) {
+    index = row_count - 1;
+  } else if (index >= row_count) {
     index = 0;
   }
 
-  // trigger partial search if:
-  //   searchText_ conaints prior failed text
-  //   prior failed text is not empty
-  //   failed index is not 0
-  //   failed search index isn't greater than current index, this could happen through user
-  //     interface message selection. Software should clear the variables when UI is adjusted.
-  if(searchText.contains(failedSearchText_) && failedSearchText_ != "" && failedSearchIndex_ !=0 && failedSearchIndex_ <= msg_mapping_.size() )
-  {
-    partialSearch = true;
-    index = failedSearchIndex_-1;
-    counter = failedSearchIndex_;
+  for (int i = 0; i < row_count; i++) {
+    if (messageLine(msg_mapping_[index]).contains(search_text, Qt::CaseInsensitive)) {
+      return index;
+    }
+    index = (index + increment + row_count) % row_count;
   }
-  int i;
-  for(i=0; i<msg_mapping_.size();i++)  // loop through all messages until end or match is found
-  {
-    const LineMap line_idx = msg_mapping_[index];
-    const LogEntry &item = db_->log()[line_idx.log_index];
-    QString tempString = item.text.join("|");  // concatenate strings
-    if(tempString.toUpper().contains(searchText))  // search match found
-    {
-      clearSearchFailure();  // reset failed search variables
-      return index;  // match found, return location and exit loop
-    }
-    counter++;  // used to track total search length
-    if(counter>=msg_mapping_.size())  // exit if all messages have been scanned
-    {
-      if((!partialSearch)||(failedSearchText_ == ""))  // store failed text if one isn't already stored
-      {
-        failedSearchText_ = searchText;
-      }
-      failedSearchIndex_ = msg_mapping_.size();
-      return searchNotFound;  // match not found, return -1 and exit loop
-    }
-    // increment (next/search) or decrement (prev) index then address corner rounding
-    index = index + increment;
-    if(index<0)  // less than 0 set to max
-    {
-      index = static_cast<int>(msg_mapping_.size() - 1);
-    }
-    else if(index>=msg_mapping_.size())  // greater than max, set to 0
-    {
-      index = 0;
-    }
-  }
-
   return -1;
 }
 
-void LogDatabaseProxyModel::clearSearchFailure()
+QString LogDatabaseProxyModel::messageLine(const LineMap & line_map) const
 {
-  // reset failed search variables, VCM 27 April 2017
-  failedSearchIndex_ = 0;
-  failedSearchText_ = "";
+  // A custom format can have other lines before and after the message.
+  return db_->log()[line_map.log_index].text.value(
+    line_map.line_index - static_cast<int>(format_pre_lines_.size()));
+}
+
+size_t LogDatabaseProxyModel::logIndex(const QModelIndex & index) const
+{
+  return msg_mapping_.at(index.row()).log_index;
+}
+
+QString LogDatabaseProxyModel::details(const LogEntry & item)
+{
+  return QString(
+    "Timestamp: %1\n"
+    "Node: %2\n"
+    "Function: %3\n"
+    "File: %4\n"
+    "Line: %5\n")
+         .arg(
+    QString::number(item.stamp.seconds(), 'f', 6),
+    QString::fromStdString(item.node),
+    QString::fromStdString(item.function),
+    QString::fromStdString(item.file),
+    QString::number(item.line));
 }
 
 QVariant LogDatabaseProxyModel::data(
-  const QModelIndex &index, int role) const
+  const QModelIndex & index, int role) const
 {
-  switch (role)
-  {
+  switch (role) {
     // Currently we're only returning data for these roles, so return immediately
     // if we're being queried for anything else.
     case Qt::DisplayRole:
@@ -518,9 +494,10 @@ QVariant LogDatabaseProxyModel::data(
       }
       return QVariant();
     case Qt::BackgroundRole:
-      if (!exclude_preview_term_.isEmpty() || !exclude_preview_regexp_.pattern().isEmpty() ||
-          !highlight_strings_.isEmpty() || !highlight_regexp_.pattern().isEmpty() ||
-          !node_colors_.empty()) {
+      if (!exclude_preview_term_.isEmpty() || !exclude_preview_regexp_.isEmpty() ||
+        !highlight_strings_.isEmpty() || !highlight_regexp_.isEmpty() ||
+        !node_colors_.empty())
+      {
         break;
       }
       return QVariant();
@@ -528,13 +505,14 @@ QVariant LogDatabaseProxyModel::data(
       return QVariant();
   }
 
-  if (index.parent().isValid() &&
-      static_cast<size_t>(index.row()) >= msg_mapping_.size()) {
+  if (index.parent().isValid() ||
+    static_cast<size_t>(index.row()) >= msg_mapping_.size())
+  {
     return QVariant();
   }
 
   const LineMap line_idx = msg_mapping_[index.row()];
-  const LogEntry &item = db_->log()[line_idx.log_index];
+  const LogEntry & item = db_->log()[line_idx.log_index];
 
   if (role == Qt::DisplayRole) {
     if (!output_format_.isEmpty()) {
@@ -591,10 +569,9 @@ QVariant LogDatabaseProxyModel::data(
     }
 
     return QVariant(QString(header) + item.text[line_idx.line_index]);
-  }
-  else if (role == Qt::BackgroundRole) {
+  } else if (role == Qt::BackgroundRole) {
     if (matchesExcludePreview(item)) {
-      return QVariant(QColor(255, 210, 130));
+      return QVariant(exclude_preview_color_);
     }
     if (matchesHighlight(item)) {
       return QVariant(highlight_color_);
@@ -604,8 +581,7 @@ QVariant LogDatabaseProxyModel::data(
       return QVariant(node_color_it->second);
     }
     return QVariant();
-  }
-  else if (role == Qt::ForegroundRole) {
+  } else if (role == Qt::ForegroundRole) {
     // A node color takes over the text color too (for contrast) unless the
     // row's background is actually coming from the exclude-preview or
     // highlight tint instead, in which case severity coloring behaves as
@@ -635,49 +611,12 @@ QVariant LogDatabaseProxyModel::data(
       default:
         return QVariant(info_color_);
     }
-  }
-  else if (role == Qt::ToolTipRole) {
-    char buffer[4096];
-    snprintf(buffer, sizeof(buffer),
-             "<p style='white-space:pre'>"
-             "Timestamp: %f\n"
-             "Seq: %d\n"
-             "Node: %s\n"
-             "Function: %s\n"
-             "File: %s\n"
-             "Line: %d\n"
-             "\n",
-             item.stamp.seconds(),
-             item.seq,
-             item.node.c_str(),
-             item.function.c_str(),
-             item.file.c_str(),
-             item.line);
-
-    QString text = (QString(buffer) +
-                    item.text.join("\n") +
-                    QString("</p>"));
-
-    return QVariant(text);
+  } else if (role == Qt::ToolTipRole) {
+    // Qt shows this as HTML, because it starts with a tag.
+    const QString text = details(item) + "\n" + item.text.join("\n");
+    return QVariant("<p style='white-space:pre'>" + text.toHtmlEscaped() + "</p>");
   } else if (role == LogDatabaseProxyModel::ExtendedLogRole) {
-    char buffer[4096];
-    snprintf(buffer, sizeof(buffer),
-             "Timestamp: %f\n"
-             "Node: %s\n"
-             "Function: %s\n"
-             "File: %s\n"
-             "Line: %d\n"
-             "Message: ",
-             item.stamp.seconds(),
-             item.node.c_str(),
-             item.function.c_str(),
-             item.file.c_str(),
-             item.line);
-
-    QString text = (QString(buffer) +
-                    item.text.join("\n"));
-
-    return QVariant(text);
+    return QVariant(details(item) + "Message: " + item.text.join("\n"));
   }
 
   return QVariant();
@@ -695,103 +634,25 @@ void LogDatabaseProxyModel::reset()
 }
 
 
-void LogDatabaseProxyModel::saveToFile(const QString& filename) const
+QString LogDatabaseProxyModel::saveToFile(const QString & filename) const
 {
-  if (filename.endsWith(".bag", Qt::CaseInsensitive)) {
-    QMessageBox::information(nullptr,
-                             tr("Bag Files not supported"),
-                             tr("Reading and writing bag files is not yet supported in ROS 2."));
-    //saveBagFile(filename);
-  }
-  else {
-    saveTextFile(filename);
-  }
-}
-
-void LogDatabaseProxyModel::saveBagFile(const QString& filename) const
-{
-  // Set up message serialization
-  auto serialized_msg = rmw_get_zero_initialized_serialized_message();
-  auto allocator = rcutils_get_default_allocator();
-  auto initial_capacity = 0u;
-  auto ret = rmw_serialized_message_init(
-    &serialized_msg,
-    initial_capacity,
-    &allocator
-  );
-  auto log_ts = rosidl_typesupport_cpp::get_message_type_support_handle<rcl_interfaces::msg::Log>();
-/*
-  // rosbag::Bag bag(filename.toStdString().c_str(), rosbag::bagmode::Write);
-  rosbag2::Writer bagwriter = rosbag2::Writer();
-
-  // Minimum time value ROS 2 can support
-  rclcpp::Time TIME_MIN = rclcpp::Time(std::numeric_limits<rcl_time_point_value_t>::min());
-
-  size_t idx = 0;
-  while (idx < msg_mapping_.size()) {
-    const LineMap line_map = msg_mapping_[idx];
-    const LogEntry &item = db_->log()[line_map.log_index];
-
-    rcl_interfaces::msg::Log log;
-    log.file = item.file;
-    log.function = item.function;
-    // log.header.seq = item.seq;
-    if (item.stamp < TIME_MIN) {
-      // Note: I think TIME_MIN is the minimum representation of
-      // ros::Time, so this branch should be impossible.  Nonetheless,
-      // it doesn't hurt.
-      log.stamp = rclcpp::Time();
-      qWarning("Msg had time (%d); it's less than ros::TIME_MIN, which is invalid. "
-               "Writing 'now' instead.",
-               item.stamp.seconds());
-    } else {
-      log.stamp = item.stamp;
+  // This only replaces the file after everything was written.
+  QSaveFile file(filename);
+  if (file.open(QIODevice::WriteOnly)) {
+    for (int i = 0; i < rowCount(QModelIndex()); i++) {
+      file.write(data(index(i), Qt::DisplayRole).toString().toUtf8() + '\n');
     }
-    log.level = item.level;
-    log.line = item.line;
-    log.msg = item.text.join("\n").toStdString();
-    log.name = item.node;
-
-    // Serialize for storage
-    ret = rmw_serialize(&log, log_ts, &serialized_msg);
-    rosbag2_storage::SerializedBagMessage bag_message;
-    bag_message.serialized_data = serialized_msg.buffer;
-
-    bag.write("/rosout", log.stamp, log);
-
-    // Advance to the next line with a different log index.
-    idx++;
-    while (idx < msg_mapping_.size() && msg_mapping_[idx].log_index == line_map.log_index) {
-      idx++;
+    // This fails if any of the writes did.
+    if (file.commit()) {
+      return QString();
     }
   }
-  bag.close();
-  */
-}
-
-void LogDatabaseProxyModel::saveTextFile(const QString& filename) const
-{
-  QFile outFile(filename);
-  if (!outFile.open(QFile::WriteOnly))
-  {
-    qWarning("Failed to open file '%s' for writing: %s",
-             qPrintable(filename), qPrintable(outFile.errorString()));
-    return;
-  }
-  QTextStream outstream(&outFile);
-  for(size_t i = 0; i < msg_mapping_.size(); i++)
-  {
-    QString line = data(index(i), Qt::DisplayRole).toString();
-    outstream << line << '\n';
-  }
-  outstream.flush();
-  outFile.close();
+  return file.errorString();
 }
 
 void LogDatabaseProxyModel::handleDatabaseCleared()
 {
   reset();
-  clearSearchFailure();  // reset failed search variables, VCM 26 April 2017
 }
 
 void LogDatabaseProxyModel::processNewMessages()
@@ -801,10 +662,10 @@ void LogDatabaseProxyModel::processNewMessages()
   // Process all messages from latest_log_index_ to the end of the
   // log.
   for (;
-       latest_log_index_ < db_->log().size();
-       latest_log_index_++)
+    latest_log_index_ < db_->log().size();
+    latest_log_index_++)
   {
-    const LogEntry &item = db_->log()[latest_log_index_];
+    const LogEntry & item = db_->log()[latest_log_index_];
     if (!acceptLogEntry(item)) {
       continue;
     }
@@ -816,12 +677,14 @@ void LogDatabaseProxyModel::processNewMessages()
   }
 
   if (!new_items.empty()) {
-    beginInsertRows(QModelIndex(),
-                    msg_mapping_.size(),
-                    static_cast<int>(msg_mapping_.size() + new_items.size() - 1));
-    msg_mapping_.insert(msg_mapping_.end(),
-                        new_items.begin(),
-                        new_items.end());
+    beginInsertRows(
+      QModelIndex(),
+      msg_mapping_.size(),
+      static_cast<int>(msg_mapping_.size() + new_items.size() - 1));
+    msg_mapping_.insert(
+      msg_mapping_.end(),
+      new_items.begin(),
+      new_items.end());
     endInsertRows();
 
     Q_EMIT messagesAdded();
@@ -839,10 +702,10 @@ void LogDatabaseProxyModel::processOldMessages()
   // for the user.
 
   for (size_t i = 0;
-       earliest_log_index_ != 0 && i < 100;
-       earliest_log_index_--, i++)
+    earliest_log_index_ != 0 && i < 100;
+    earliest_log_index_--, i++)
   {
-    const LogEntry &item = db_->log()[earliest_log_index_-1];
+    const LogEntry & item = db_->log()[earliest_log_index_ - 1];
     if (!acceptLogEntry(item)) {
       continue;
     }
@@ -851,18 +714,21 @@ void LogDatabaseProxyModel::processOldMessages()
     for (int i = 0; i < line_count; i++) {
       // Note that we have to add the lines backwards to maintain the proper order.
       early_mapping_.push_front(
-        LineMap(earliest_log_index_-1, line_count-1-i));
+        LineMap(earliest_log_index_ - 1, line_count - 1 - i));
     }
   }
 
   if ((earliest_log_index_ == 0 && !early_mapping_.empty()) ||
-      (early_mapping_.size() > 200)) {
-    beginInsertRows(QModelIndex(),
-                    0,
-                    static_cast<int>(early_mapping_.size() - 1));
-    msg_mapping_.insert(msg_mapping_.begin(),
-                        early_mapping_.begin(),
-                        early_mapping_.end());
+    (early_mapping_.size() > 200))
+  {
+    beginInsertRows(
+      QModelIndex(),
+      0,
+      static_cast<int>(early_mapping_.size() - 1));
+    msg_mapping_.insert(
+      msg_mapping_.begin(),
+      early_mapping_.begin(),
+      early_mapping_.end());
     early_mapping_.clear();
     endInsertRows();
 
@@ -881,7 +747,7 @@ void LogDatabaseProxyModel::scheduleIdleProcessing()
   }
 }
 
-bool LogDatabaseProxyModel::acceptLogEntry(const LogEntry &item)
+bool LogDatabaseProxyModel::acceptLogEntry(const LogEntry & item)
 {
   if (!(item.level_mask & severity_mask_)) {
     return false;
@@ -896,13 +762,9 @@ bool LogDatabaseProxyModel::acceptLogEntry(const LogEntry &item)
   }
 
   if (use_regular_expressions_) {
-    // For multi-line messages, we join the lines together with a
-    // space to make it easy for users to use filters that spread
-    // across the new lines.
-
     // Don't let an empty regexp filter out everything
-    return exclude_regexp_.pattern().isEmpty() ||
-      !exclude_regexp_.match(item.text.join(" ")).hasMatch();
+    return exclude_regexp_.isEmpty() ||
+           !exclude_regexp_.matches(item);
   } else {
     for (int i = 0; i < exclude_strings_.size(); i++) {
       if (item.text.join(" ").contains(exclude_strings_[i], Qt::CaseInsensitive)) {
@@ -917,25 +779,25 @@ bool LogDatabaseProxyModel::acceptLogEntry(const LogEntry &item)
 // Return true if the item matches the exclude term currently being typed
 // (but not yet committed).  Used to highlight rows instead of hiding them
 // while the user is still composing the term.
-bool LogDatabaseProxyModel::matchesExcludePreview(const LogEntry &item) const
+bool LogDatabaseProxyModel::matchesExcludePreview(const LogEntry & item) const
 {
   if (use_regular_expressions_) {
-    return !exclude_preview_regexp_.pattern().isEmpty() &&
-      exclude_preview_regexp_.match(item.text.join(" ")).hasMatch();
+    return !exclude_preview_regexp_.isEmpty() &&
+           exclude_preview_regexp_.matches(item);
   }
 
   return !exclude_preview_term_.isEmpty() &&
-    item.text.join(" ").contains(exclude_preview_term_, Qt::CaseInsensitive);
+         item.text.join(" ").contains(exclude_preview_term_, Qt::CaseInsensitive);
 }
 
 // Return true if the item matches the (persistent) highlight filter.
 // Unlike the exclude preview, this never affects which rows are accepted --
 // it only decides whether the row gets tinted highlight_color_.
-bool LogDatabaseProxyModel::matchesHighlight(const LogEntry &item) const
+bool LogDatabaseProxyModel::matchesHighlight(const LogEntry & item) const
 {
   if (use_regular_expressions_) {
-    return !highlight_regexp_.pattern().isEmpty() &&
-      highlight_regexp_.match(item.text.join(" ")).hasMatch();
+    return !highlight_regexp_.isEmpty() &&
+           highlight_regexp_.matches(item);
   }
 
   for (int i = 0; i < highlight_strings_.size(); i++) {
@@ -949,15 +811,18 @@ bool LogDatabaseProxyModel::matchesHighlight(const LogEntry &item) const
 // Formats a timestamp the same way regardless of whether it's going into
 // the default fixed layout or a custom output_format_ line, so the two
 // stay in sync as display_absolute_time_/human_readable_time_ change.
-void LogDatabaseProxyModel::formatTimestamp(const rclcpp::Time &stamp, char *buf, size_t size) const
+void LogDatabaseProxyModel::formatTimestamp(
+  const rclcpp::Time & stamp, char * buf,
+  size_t size) const
 {
   if (display_absolute_time_) {
     if (human_readable_time_) {
-      char date_str[std::size("yyyy-mm-dd hh:mm:ss")];
-      const time_t time = static_cast<time_t>(stamp.seconds());
-      int32_t milliseconds = static_cast<int>(1000.0 * (stamp.seconds() - std::floor(stamp.seconds())));
-      std::strftime(std::data(date_str),
-        std::size(date_str),
+      char date_str[sizeof("yyyy-mm-dd hh:mm:ss")] = {};
+      const time_t time = static_cast<time_t>(stamp.nanoseconds() / NANOSECONDS_PER_SECOND);
+      const int milliseconds = millisecondsOf(stamp.nanoseconds());
+      std::strftime(
+        date_str,
+        sizeof(date_str),
         "%F %T",
         std::localtime(&time));
       snprintf(buf, size, "%s:%03d", date_str, milliseconds);
@@ -965,13 +830,15 @@ void LogDatabaseProxyModel::formatTimestamp(const rclcpp::Time &stamp, char *buf
       snprintf(buf, size, "%f", stamp.seconds());
     }
   } else {
-    rclcpp::Duration t = stamp - db_->minTime();
+    // Messages without a real time can be before the first one.
+    const int64_t nanoseconds =
+      (std::max(stamp, db_->minTime()) - db_->minTime()).nanoseconds();
 
-    int32_t secs = t.seconds();
+    const int secs = static_cast<int>(nanoseconds / NANOSECONDS_PER_SECOND);
     int hours = secs / 60 / 60;
     int minutes = (secs / 60) % 60;
     int seconds = (secs % 60);
-    int milliseconds = static_cast<int>(1000.0 * (t.seconds() - static_cast<double>(secs)));
+    const int milliseconds = millisecondsOf(nanoseconds);
 
     snprintf(buf, size, "%d:%02d:%02d:%03d", hours, minutes, seconds, milliseconds);
   }
@@ -995,7 +862,16 @@ void LogDatabaseProxyModel::parseOutputFormat()
     return;
   }
 
-  QStringList lines = output_format_.split('\n');
+  // Replace the same escape sequences as ROS 2.  Colors and the other ones for
+  // terminals have no use here.
+  static const QRegularExpression terminal_codes(
+    "(\\\\x1b|\x1b)\\[[0-9;]*m|\\\\x1b|\\\\[abr]");
+  QString format = output_format_;
+  format.remove(terminal_codes);
+  format.replace("\\n", "\n");
+  format.replace("\\t", "\t");
+
+  QStringList lines = format.split('\n');
   int message_line_index = -1;
   for (int i = 0; i < lines.size(); i++) {
     if (lines[i].contains("{message}")) {
@@ -1025,7 +901,7 @@ void LogDatabaseProxyModel::parseOutputFormat()
 // Number of rows a single log entry expands to: unchanged (one row per
 // physical message line) when there's no custom format, or header lines +
 // one row per message line + footer lines when there is.
-int LogDatabaseProxyModel::entryLineCount(const LogEntry &item) const
+int LogDatabaseProxyModel::entryLineCount(const LogEntry & item) const
 {
   if (output_format_.isEmpty()) {
     return item.text.size();
@@ -1033,7 +909,7 @@ int LogDatabaseProxyModel::entryLineCount(const LogEntry &item) const
   return format_pre_lines_.size() + item.text.size() + format_post_lines_.size();
 }
 
-QString LogDatabaseProxyModel::formatCustomLine(const LogEntry &item, int line_index) const
+QString LogDatabaseProxyModel::formatCustomLine(const LogEntry & item, int line_index) const
 {
   if (line_index < format_pre_lines_.size()) {
     return substituteTokens(format_pre_lines_[line_index], item, QString());
@@ -1049,7 +925,7 @@ QString LogDatabaseProxyModel::formatCustomLine(const LogEntry &item, int line_i
 }
 
 QString LogDatabaseProxyModel::substituteTokens(
-  const QString &line_template, const LogEntry &item, const QString &message) const
+  const QString & line_template, const LogEntry & item, const QString & message) const
 {
   QString severity;
   switch (item.getLogLvl()) {
@@ -1071,6 +947,12 @@ QString LogDatabaseProxyModel::substituteTokens(
   line.replace("{file_name}", QString::fromStdString(item.file));
   line.replace("{line_number}", QString::number(item.line));
   line.replace("{time}", stamp);
+  // Unlike {time}, these don't depend on the options for timestamps.
+  line.replace("{time_as_nanoseconds}", QString::number(item.stamp.nanoseconds()));
+  if (line.contains("{date_time_with_ms}")) {
+    const QDateTime time = QDateTime::fromMSecsSinceEpoch(item.stamp.nanoseconds() / 1000000);
+    line.replace("{date_time_with_ms}", time.toString("yyyy-MM-dd hh:mm:ss.zzz"));
+  }
   line.replace("{message}", message);
   return line;
 }
@@ -1078,10 +960,10 @@ QString LogDatabaseProxyModel::substituteTokens(
 // Return true if the item message contains at least one of the
 // strings in include_filter_.  Always returns true if there are no
 // include strings.
-bool LogDatabaseProxyModel::testIncludeFilter(const LogEntry &item)
+bool LogDatabaseProxyModel::testIncludeFilter(const LogEntry & item)
 {
   if (use_regular_expressions_) {
-    return include_regexp_.match(item.text.join(" ")).hasMatch();
+    return include_regexp_.matches(item);
   } else {
     if (include_strings_.empty()) {
       return true;
@@ -1100,9 +982,10 @@ bool LogDatabaseProxyModel::testIncludeFilter(const LogEntry &item)
 void LogDatabaseProxyModel::minTimeUpdated()
 {
   if (display_time_ &&
-      !display_absolute_time_
-      && !msg_mapping_.empty()) {
-    Q_EMIT dataChanged(index(0), index(msg_mapping_.size()));
+    !display_absolute_time_ &&
+    !msg_mapping_.empty())
+  {
+    Q_EMIT dataChanged(index(0), index(msg_mapping_.size() - 1));
   }
 }
 }  // namespace swri_console
