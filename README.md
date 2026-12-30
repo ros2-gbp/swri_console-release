@@ -1,3 +1,26 @@
+## swri_console (humble) - 2.4.1-1
+
+The packages in the `swri_console` repository were released into the `humble` distro by running `/usr/bin/bloom-release --rosdistro humble --track humble swri_console --edit` on `Wed, 30 Dec 2026 22:53:29 -0000`
+
+The `swri_console` package was released.
+
+Version of package(s) in repository `swri_console`:
+
+- upstream repository: https://github.com/swri-robotics/swri_console.git
+- release repository: https://github.com/ros2-gbp/swri_console-release.git
+- rosdistro version: `2.4.0-1`
+- old version: `2.4.0-1`
+- new version: `2.4.1-1`
+
+Versions of tools used:
+
+- bloom version: `0.14.4`
+- catkin_pkg version: `1.1.1`
+- rosdep version: `0.27.0`
+- rosdistro version: `1.1.0`
+- vcstools version: `0.1.42`
+
+
 ## swri_console (rolling) - 2.4.0-1
 
 The packages in the `swri_console` repository were released into the `rolling` distro by running `/usr/bin/bloom-release --edit --rosdistro rolling swri_console` on `Sat, 12 Sep 2026 16:57:14 -0000`
